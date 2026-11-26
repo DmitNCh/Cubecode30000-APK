@@ -395,8 +395,8 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         }
 
         // 2. Корректируем прошлое состояние в T_gps и прогоняем поверх него накопленные приращения IMU до текущего такта
-        varfastReplayXq32 = histPosXq32 + ((errXq32 >> 10) * gainNum)
-        varfastReplayYq32 = histPosYq32 + ((errYq32 >> 10) * gainNum)
+        varfastReplayXq32 = histPosXq32 + ((errXq32 shr 10) * gainNum)
+        varfastReplayYq32 = histPosYq32 + ((errYq32 shr 10) * gainNum)
 
         var cursor = matchedIdx
         while (cursor != ringHead) {
