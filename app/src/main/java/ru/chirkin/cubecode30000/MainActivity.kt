@@ -407,7 +407,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
 
         // Коэффициент доверия срезу (в целочисленных долях из 1024)
         val gainNum = when {
-            hasGpsSpeed && loc.speed > 5.0f -> 920L // АВТО/БЕГ: мгновенный захват траектории
+            isDrivingNow && loc.speed > 5.0f -> 920L // АВТО/БЕГ: мгновенный захват траектории
             isMovingNow                     -> 740L // ШАГ: быстрое схождение без раскачки
             rawAcc < bestGpsAcc * 1.1       -> 512L // Уточнение стоянки по чистому спутнику
             else                            -> 220L
@@ -431,7 +431,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         posYq32 = varfastReplayYq32
 
         // Обновляем вектор скорости Q16.16 по курсу GNSS при движении
-        if (hasGpsSpeed && loc.hasBearing()) {
+        if (isDrivingNow && loc.hasBearing()) {
             val spd = loc.speed.toDouble()
             val brgRad = Math.toRadians(loc.bearing.toDouble())
             velXq16 = (spd * sin(brgRad) * 65536.0).toInt()
