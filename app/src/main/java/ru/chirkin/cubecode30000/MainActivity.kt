@@ -254,19 +254,18 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
                 val instantEnergy = rawAx * rawAx + rawAy * rawAy + rawAz * rawAz
                 imuEnergyWindow = imuEnergyWindow * 0.92 + instantEnergy * 0.08
 
-                val noStepsRecently = (hwTimestampNs - lastStepNs) > 1_800_000_000L
-                val speedNormQ16 = abs(velXq16.toLong()) + abs(velYq16.toLong())
+                val noStepsRecently = (hwTimestampNs - lastStepNs) > 1_200_000_000L
+                val hasVehicleSpeed = (stateFlags and 2) != 0
 
-                // ZUPT_LOCK: если устройство неподвижно, жестко обнуляем вектор скорости (Vx = Vy = Vz = 0)
-                if (hardHold && noStepsRecently && imuEnergyWindow < 0.08 && speedNormQ16 < 98304L) {
+                // ЖЕСТКИЙ ЯКОРЬ ZUPT_LOCK: без физического шага или скорости авто (>5 км/ч)
+                // акселерометр НЕ ИМЕЕТ ПРАВА сдвигать координаты от наклона рук в помещении!
+                if (hardHold && noStepsRecently && !hasVehicleSpeed) {
                     velXq16 = 0
                     velYq16 = 0
                     velZq16 = 0
-                    stateFlags = stateFlags or 1 // Бит0 = ZUPT_LOCK
+                    stateFlags = stateFlags or 1 // Бит0 = ZUPT_LOCK (Мёртвый якорь)
                     recordRingSnapshot(hwTimestampNs, 0L, 0L)
                     return
-                } else if (imuEnergyWindow > 0.22) {
-                    stateFlags = stateFlags and 1.inv()
                 }
 
                 // Режекторный БИХ-фильтр (Notch Biquad) до интегратора
@@ -375,13 +374,33 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         val errYq32 = gpsYq32 - histPosYq32
         val errMeters = hypot(errXq32 / 4294967296.0, errYq32 / 4294967296.0)
 
-        val isZuptLocked = (stateFlags and 1) != 0
-        val hasGpsSpeed = loc.hasSpeed() && loc.speed > 0.45f
-        val isMovingNow = !isZuptLocked || hasGpsSpeed || errMeters > max(2.2, rawAcc * 0.65)
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val isSteppingNow = (nowNs - lastStepNs) < 1_500_000_000L
+        // Для езды без шагов требуем реальную доплеровскую скорость >= 1.35 м/с (~5 км/ч) и смещение больше радиуса точности
+        val isDrivingNow = loc.hasSpeed() && loc.speed >= 1.35f && rawAcc < 18.0 && errMeters > rawAcc * 0.8
+        if (isDrivingNow) {
+            stateFlags = (stateFlags or 2) and 1.inv()
+        } else {
+            stateFlags = stateFlags and 2.inv()
+            if (!isSteppingNow) stateFlags = stateFlags or 1
+        }
 
-        // Если активен ZUPT_LOCK (устройство неподвижно), мелкий шум GPS списываем в счетчик шумодава
-        if (hardHold && !isMovingNow && errMeters < 2.2) {
-            cleanedNoiseMeters += errMeters * 0.85
+        val isMovingNow = isSteppingNow || isDrivingNow
+
+        // МЁРТВЫЙ ЯКОРЬ: если человек стоит на месте (нет шагов и нет езды),
+        // но появилась более точная точка от спутника в начале — один раз мягко уточняем репер без рисования хвоста,
+        // а все остальные прыжки GPS (хоть 2м, хоть 30м) полностью гасим в ШУМ ОЧИЩЕН!
+        if (hardHold && !isMovingNow) {
+            if (rawAcc < bestGpsAcc * 0.75 && errMeters < 35.0) {
+                bestGpsAcc = rawAcc
+                posXq32 = gpsXq32
+                posYq32 = gpsYq32
+                pushStateToUi(0.0, true)
+                return
+            }
+            velXq16 = 0
+            velYq16 = 0
+            cleanedNoiseMeters += (errMeters * 0.5).coerceAtMost(4.5)
             pushStateToUi(0.0, false)
             return
         }
@@ -588,7 +607,12 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     lat=nLat; lon=nLon; acc=nAcc; noise=nNoise; modeStr=nMode;
     if(pm) pm.geometry.setCoordinates([lat,lon]);
     if(map && recenter) map.setCenter([lat,lon]);
-    if((running || moved>0.25) && moved>0.08) addDist(moved);
+    if(moved > 0.20) {
+      addDist(moved);
+    } else if(path.length <= 1) {
+      path = [[lat,lon]];
+      if(line) line.geometry.setCoordinates(path);
+    }
     updUi();
   };
   window.onNativeStep = function(){ steps++; updUi(); };
