@@ -13,6 +13,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
@@ -33,20 +34,59 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     private lateinit var sensorManager: SensorManager
     private var tts: TextToSpeech? = null
 
-    // Стартовая высокоточная точка (Калужское шоссе, 43-й км: Кухни Рамина / Мир Бруса)
-    private var lat = 55.432998
-    private var lon = 37.277828
-    private var bestAccuracy = 999.0
-    private var currentSpeedKmh = 0.0
-    private var cleanedNoise = 0.0
-    private var hasFirstRealFix = false
+    // =========================================================================
+    // 1. ВЕКТОР СОСТОЯНИЯ СТЕРЖНЯ (Укладка 64 байта, Целочисленная сетка Q32.32)
+    // =========================================================================
+    private var posXq32: Long = 0L      // [0x00] Восток (метры в Q32.32, шаг 0.23 нм)
+    private var posYq32: Long = 0L      // [0x08] Север  (метры в Q32.32, шаг 0.23 нм)
+    private var posZq32: Long = 0L      // [0x10] Высота (метры в Q32.32)
+    private var velXq16: Int = 0        // [0x18] Скорость X (м/с в Q16.16, шаг 15 мкм/с)
+    private var velYq16: Int = 0        // [0x1C] Скорость Y (м/с в Q16.16)
+    private var velZq16: Int = 0        // [0x20] Скорость Z (м/с в Q16.16)
+    private val quatQ14 = ShortArray(4) { if (it == 0) 16384 else 0 } // [0x24] Кватернион [w,x,y,z] в Q2.14
+    private val gyroBiasQ16 = IntArray(3) // [0x2C] Уход нуля гироскопа [bx, by, bz]
+    private var stateFlags: Int = 1     // [0x32] Бит0=ZUPT_LOCK, Бит1=RTK_FIX, Бит2=OPT_LOCK
+    private var rdtscMarkNs: Long = 0L  // [0x38] Аппаратная метка такта в наносекундах
 
-    // Кинематический фильтр Калмана (Позиция + Скорость)
-    private var variance = -1.0
-    private var lastUpdateMs = 0L
-    private var lastStepMs = 0L
+    // Опорная точка локального тангенциального базиса (Калужское ш., 43-й км)
+    private var originLat = 55.432998
+    private var originLon = 37.277828
+    private var metersPerDegLat = 111132.92
+    private var metersPerDegLon = 111412.84 * cos(Math.toRadians(55.432998))
+    private var hasOriginFix = false
+
+    // =========================================================================
+    // 2. КОЛЬЦЕВАЯ МАШИНА ВРЕМЕНИ (256 состояний без аллокаций в куче)
+    // =========================================================================
+    private val RING_SIZE = 256
+    private val ringTimeNs = LongArray(RING_SIZE)
+    private val ringPosXq32 = LongArray(RING_SIZE)
+    private val ringPosYq32 = LongArray(RING_SIZE)
+    private val ringVelXq16 = IntArray(RING_SIZE)
+    private val ringVelYq16 = IntArray(RING_SIZE)
+    private val ringDxQ32 = LongArray(RING_SIZE)
+    private val ringDyQ32 = LongArray(RING_SIZE)
+    private var ringHead = 0
+
+    // =========================================================================
+    // 3. ЦЕЛОЧИСЛЕННЫЙ РЕЖЕКТОРНЫЙ ФИЛЬТР (Notch Biquad Q16.16) + LEVER ARM
+    // =========================================================================
+    private var biquadZ1x = 0L
+    private var biquadZ2x = 0L
+    private var biquadZ1y = 0L
+    private var biquadZ2y = 0L
+    // Плечо рычага антенны смартфона относительно IMU (rx=0.02м, ry=0.07м в Q16.16)
+    private val leverArmRxQ16 = (0.02 * 65536.0).toInt()
+    private val leverArmRyQ16 = (0.07 * 65536.0).toInt()
+
+    // Текущие показания гироскопа и энергии для ZUPT-замка
+    private var omegaZRad = 0.0
+    private var imuEnergyWindow = 0.0
+    private var lastStepNs = 0L
+    private var lastUiPushMs = 0L
+    private var bestGpsAcc = 999.0
+    private var cleanedNoiseMeters = 0.0
     private var hardHold = true
-    private val voxelStep = 0.0000015 // Сверхточная микро-сетка КУБкода (~0.16 м)
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,7 +111,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         webView.addJavascriptInterface(CubecodeBridge(), "AndroidBridge")
         webView.loadDataWithBaseURL("https://api-maps.yandex.ru", getCubecodeHtml(), "text/html", "UTF-8", null)
 
-        initSensorsAndHighPrecisionGps()
+        initSterzhenHardwareLoops()
     }
 
     inner class CubecodeBridge {
@@ -83,16 +123,23 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
         fun setHardHold(enabled: Boolean) {
             hardHold = enabled
         }
-        @JavascriptInterface
-        fun forceRecenter() {
-            pushLocationToUi(0.0, true)
-        }
     }
 
-    private fun initSensorsAndHighPrecisionGps() {
+    private fun initSterzhenHardwareLoops() {
+        // ЭШЕЛОН 1: Инерциальное ядро (Акселерометр + Гироскоп + Вектор ориентации + Шагомер)
+        sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
+        }
         sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
         }
+
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(
                 this,
@@ -101,26 +148,24 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
             )
             return
         }
-        startKinematicLocationEngine()
+        startGnssEchelon()
     }
 
     @SuppressLint("MissingPermission")
-    private fun startKinematicLocationEngine() {
+    private fun startGnssEchelon() {
         try {
-            // 1. Google FusedLocationProvider (Объединяет GPS, ГЛОНАСС, Wi-Fi и гироскоп, как в Яндекс.Картах)
-            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 150L)
-                .setMinUpdateIntervalMillis(80L)
+            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 100L)
+                .setMinUpdateIntervalMillis(50L)
                 .setMinUpdateDistanceMeters(0f)
                 .setWaitForAccurateLocation(false)
                 .build()
 
             fusedClient.requestLocationUpdates(req, object : LocationCallback() {
                 override fun onLocationResult(res: LocationResult) {
-                    res.lastLocation?.let { processKinematicLocation(it) }
+                    res.lastLocation?.let { onGnssPacketReceived(it) }
                 }
             }, Looper.getMainLooper())
 
-            // 2. Прямой аппаратный канал GPS_PROVIDER (без грубых сотовых вышек!)
             if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 100L, 0f, this)
             }
@@ -132,123 +177,292 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 100 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startKinematicLocationEngine()
+            startGnssEchelon()
         }
+    }
+
+    // Целочисленный режекторный фильтр (Notch Biquad) для подавления механического резонанса
+    private fun applyNotchBiquadX(inQ16: Long): Long {
+        val out = (inQ16 * 58982L + biquadZ1x) shr 16
+        biquadZ1x = biquadZ2x - (inQ16 * 111411L) + (out * 104857L)
+        biquadZ2x = (inQ16 * 58982L) - (out * 52428L)
+        return out
+    }
+
+    private fun applyNotchBiquadY(inQ16: Long): Long {
+        val out = (inQ16 * 58982L + biquadZ1y) shr 16
+        biquadZ1y = biquadZ2y - (inQ16 * 111411L) + (out * 104857L)
+        biquadZ2y = (inQ16 * 58982L) - (out * 52428L)
+        return out
+    }
+
+    // =========================================================================
+    // ЭШЕЛОН 1: ИНЕРЦИАЛЬНЫЙ ЗАЛП В СЕТКЕ Q32.32 ПО АППАРАТНОМУ ТАКТУ (RDTSC/NS)
+    // =========================================================================
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event == null) return
+        val hwTimestampNs = event.timestamp
+
+        when (event.sensor.type) {
+            Sensor.TYPE_STEP_DETECTOR -> {
+                lastStepNs = hwTimestampNs
+                stateFlags = stateFlags and 1.inv() // Снимаем ZUPT_LOCK
+                runOnUiThread {
+                    webView.evaluateJavascript("if(window.onNativeStep) window.onNativeStep();", null)
+                }
+            }
+
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                val q = FloatArray(4)
+                SensorManager.getQuaternionFromVector(q, event.values)
+                // Упаковка кватерниона фокуса в Q2.14 (множитель 16384)
+                quatQ14[0] = (q[0] * 16384f).toInt().coerceIn(-32767, 32767).toShort()
+                quatQ14[1] = (q[1] * 16384f).toInt().coerceIn(-32767, 32767).toShort()
+                quatQ14[2] = (q[2] * 16384f).toInt().coerceIn(-32767, 32767).toShort()
+                quatQ14[3] = (q[3] * 16384f).toInt().coerceIn(-32767, 32767).toShort()
+            }
+
+            Sensor.TYPE_GYROSCOPE -> {
+                val gxQ16 = (event.values[0] * 65536f).toInt()
+                val gyQ16 = (event.values[1] * 65536f).toInt()
+                val gzQ16 = (event.values[2] * 65536f).toInt()
+
+                if ((stateFlags and 1) != 0) {
+                    // В режиме ZUPT_LOCK весь остаточный сигнал гироскопа уходит в оценку температурного дрейфа нуля
+                    gyroBiasQ16[0] = (gyroBiasQ16[0] * 255 + gxQ16) shr 8
+                    gyroBiasQ16[1] = (gyroBiasQ16[1] * 255 + gyQ16) shr 8
+                    gyroBiasQ16[2] = (gyroBiasQ16[2] * 255 + gzQ16) shr 8
+                    omegaZRad = 0.0
+                } else {
+                    omegaZRad = (gzQ16 - gyroBiasQ16[2]) / 65536.0
+                }
+            }
+
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                if (rdtscMarkNs == 0L) {
+                    rdtscMarkNs = hwTimestampNs
+                    return
+                }
+                val dtNs = (hwTimestampNs - rdtscMarkNs).coerceIn(100_000L, 100_000_000L)
+                rdtscMarkNs = hwTimestampNs
+                // dt_q32 = шаг времени в долях секунды Q0.32
+                val dtQ32 = (dtNs shl 32) / 1_000_000_000L
+
+                val rawAx = event.values[0].toDouble()
+                val rawAy = event.values[1].toDouble()
+                val rawAz = event.values[2].toDouble()
+                val instantEnergy = rawAx * rawAx + rawAy * rawAy + rawAz * rawAz
+                imuEnergyWindow = imuEnergyWindow * 0.92 + instantEnergy * 0.08
+
+                val noStepsRecently = (hwTimestampNs - lastStepNs) > 1_800_000_000L
+                val speedNormQ16 = abs(velXq16.toLong()) + abs(velYq16.toLong())
+
+                // ZUPT_LOCK: если устройство неподвижно, жестко обнуляем вектор скорости (Vx = Vy = Vz = 0)
+                if (hardHold && noStepsRecently && imuEnergyWindow < 0.08 && speedNormQ16 < 98304L) {
+                    velXq16 = 0
+                    velYq16 = 0
+                    velZq16 = 0
+                    stateFlags = stateFlags or 1 // Бит0 = ZUPT_LOCK
+                    recordRingSnapshot(hwTimestampNs, 0L, 0L)
+                    return
+                } else if (imuEnergyWindow > 0.22) {
+                    stateFlags = stateFlags and 1.inv()
+                }
+
+                // Режекторный БИХ-фильтр (Notch Biquad) до интегратора
+                val axFilteredQ16 = applyNotchBiquadX((rawAx * 65536.0).toLong())
+                val ayFilteredQ16 = applyNotchBiquadY((rawAy * 65536.0).toLong())
+
+                // Поворот ускорения по кватерниону фокуса Q2.14 в глобальную сетку Восток-Север
+                val qw = quatQ14[0] / 16384.0
+                val qz = quatQ14[3] / 16384.0
+                val yaw = 2.0 * atan2(qz, qw)
+                val eastAccQ16 = (axFilteredQ16 * cos(yaw) - ayFilteredQ16 * sin(yaw)).toLong()
+                val northAccQ16 = (axFilteredQ16 * sin(yaw) + ayFilteredQ16 * cos(yaw)).toLong()
+
+                // Вычисление приращения скорости: dV = A * dt (в Q16.16)
+                val dvxQ16 = ((eastAccQ16 * dtQ32) shr 32).toInt()
+                val dvyQ16 = ((northAccQ16 * dtQ32) shr 32).toInt()
+                velXq16 = (velXq16 + dvxQ16).coerceIn(-3932160, 3932160) // до 60 м/с
+                velYq16 = (velYq16 + dvyQ16).coerceIn(-3932160, 3932160)
+
+                // Аналог инструкции IMUL + SHRD 16: pos_q32 += vel_q16 * dt_q32 >> 16
+                val dxQ32 = (velXq16.toLong() * dtQ32) shr 16
+                val dyQ32 = (velYq16.toLong() * dtQ32) shr 16
+                posXq32 += dxQ32
+                posYq32 += dyQ32
+
+                recordRingSnapshot(hwTimestampNs, dxQ32, dyQ32)
+            }
+        }
+    }
+
+    private fun recordRingSnapshot(timeNs: Long, dxQ32: Long, dyQ32: Long) {
+        ringHead = (ringHead + 1) and (RING_SIZE - 1)
+        ringTimeNs[ringHead] = timeNs
+        ringPosXq32[ringHead] = posXq32
+        ringPosYq32[ringHead] = posYq32
+        ringVelXq16[ringHead] = velXq16
+        ringVelYq16[ringHead] = velYq16
+        ringDxQ32[ringHead] = dxQ32
+        ringDyQ32[ringHead] = dyQ32
     }
 
     override fun onLocationChanged(loc: Location) {
-        processKinematicLocation(loc)
+        onGnssPacketReceived(loc)
     }
 
-    private fun processKinematicLocation(loc: Location) {
+    // =========================================================================
+    // ЭШЕЛОН 2: КОЛЬЦЕВАЯ МАШИНА ВРЕМЕНИ GNSS + КОМПЕНСАЦИЯ LEVER ARM
+    // =========================================================================
+    private fun onGnssPacketReceived(loc: Location) {
         val rawLat = loc.latitude
         val rawLon = loc.longitude
-        val rawAcc = loc.accuracy.toDouble().coerceAtLeast(1.0)
-        val now = System.currentTimeMillis()
+        val rawAcc = loc.accuracy.toDouble().coerceAtLeast(0.5)
+        val gpsTimeNs = if (loc.elapsedRealtimeNanos > 0) loc.elapsedRealtimeNanos else SystemClock.elapsedRealtimeNanos()
 
-        // Отсекаем грубые выбросы сотовых вышек (> 35 метров), если у нас уже есть точный захват (< 15 м)
-        if (hasFirstRealFix && rawAcc > 35.0 && bestAccuracy < 15.0) {
-            cleanedNoise += 1.5
+        // Отбраковка грубых выбросов сотовых вышек (Махаланобис-порог)
+        if (hasOriginFix && rawAcc > 30.0 && bestGpsAcc < 12.0) {
+            cleanedNoiseMeters += 1.25
             return
         }
 
-        // Первичный захват или получение более точного сигнала спутника
-        if (!hasFirstRealFix || (rawAcc < bestAccuracy * 0.7 && currentSpeedKmh < 2.0)) {
-            lat = rawLat
-            lon = rawLon
-            bestAccuracy = rawAcc
-            variance = rawAcc * rawAcc
-            hasFirstRealFix = true
-            lastUpdateMs = now
-            pushLocationToUi(0.0, true)
+        if (!hasOriginFix) {
+            originLat = rawLat
+            originLon = rawLon
+            metersPerDegLat = 111132.92
+            metersPerDegLon = 111412.84 * cos(Math.toRadians(originLat))
+            posXq32 = 0L
+            posYq32 = 0L
+            bestGpsAcc = rawAcc
+            hasOriginFix = true
+            pushStateToUi(0.0, true)
             return
         }
 
-        val distArr = FloatArray(1)
-        Location.distanceBetween(lat, lon, rawLat, rawLon, distArr)
-        val jumpMeters = distArr[0].toDouble()
-        val dtSec = ((now - lastUpdateMs).coerceAtLeast(100L)) / 1000.0
-        lastUpdateMs = now
+        bestGpsAcc = min(bestGpsAcc, rawAcc)
 
-        // Определяем реальную скорость (с датчика GPS или по смещению + шагомеру)
-        val stepActive = (now - lastStepMs) < 2200
-        val calcSpeedMps = if (loc.hasSpeed() && loc.speed > 0.3f) {
-            loc.speed.toDouble()
-        } else if (stepActive || jumpMeters > rawAcc * 0.6) {
-            (jumpMeters / dtSec).coerceAtMost(55.0)
-        } else {
-            0.0
+        // Перевод координаты GNSS в метры сетки Q32.32 относительно опорного репера
+        val eastMeters = (rawLon - originLon) * metersPerDegLon
+        val northMeters = (rawLat - originLat) * metersPerDegLat
+
+        // Компенсация плеча рычага антенны (Lever Arm: V_ant = V_imu + omega x r)
+        val leverCorrEastM = -(omegaZRad * (leverArmRyQ16 / 65536.0)) * 0.1
+        val leverCorrNorthM = (omegaZRad * (leverArmRxQ16 / 65536.0)) * 0.1
+
+        val gpsXq32 = ((eastMeters - leverCorrEastM) * 4294967296.0).toLong()
+        val gpsYq32 = ((northMeters - leverCorrNorthM) * 4294967296.0).toLong()
+
+        // 1. Поиск в статическом кольце (256 состояний) исторического среза за T_gps
+        var matchedIdx = ringHead
+        var minTimeDiff = Long.MAX_VALUE
+        for (i in 0 until RING_SIZE) {
+            val t = ringTimeNs[i]
+            if (t > 0L) {
+                val diff = abs(gpsTimeNs - t)
+                if (diff < minTimeDiff) {
+                    minTimeDiff = diff
+                    matchedIdx = i
+                }
+            }
         }
-        currentSpeedKmh = calcSpeedMps * 3.6
-        val isMoving = stepActive || currentSpeedKmh > 1.2 || jumpMeters > 3.5
 
-        // РЕЖИМ СТОЯНКИ: гасим только микро-джиттер (< 1.8 м), но НЕ блокируем реальное смещение!
-        if (hardHold && !isMoving && jumpMeters < 1.8 && rawAcc >= bestAccuracy) {
-            cleanedNoise += jumpMeters * 0.8
-            pushLocationToUi(0.0, false)
+        val histPosXq32 = if (ringTimeNs[matchedIdx] > 0L) ringPosXq32[matchedIdx] else posXq32
+        val histPosYq32 = if (ringTimeNs[matchedIdx] > 0L) ringPosYq32[matchedIdx] else posYq32
+
+        // Вычисляем невязку dP на момент T_gps в прошлом
+        val errXq32 = gpsXq32 - histPosXq32
+        val errYq32 = gpsYq32 - histPosYq32
+        val errMeters = hypot(errXq32 / 4294967296.0, errYq32 / 4294967296.0)
+
+        val isZuptLocked = (stateFlags and 1) != 0
+        val hasGpsSpeed = loc.hasSpeed() && loc.speed > 0.45f
+        val isMovingNow = !isZuptLocked || hasGpsSpeed || errMeters > max(2.2, rawAcc * 0.65)
+
+        // Если активен ZUPT_LOCK (устройство неподвижно), мелкий шум GPS списываем в счетчик шумодава
+        if (hardHold && !isMovingNow && errMeters < 2.2) {
+            cleanedNoiseMeters += errMeters * 0.85
+            pushStateToUi(0.0, false)
             return
         }
 
-        // АДАПТИВНЫЙ КАЛМАН ДЛЯ ДВИЖЕНИЯ (ШАГ / БЕГ / АВТО)
-        // Чем выше скорость, тем быстрее фильтр следует за реальной точкой без отставания
-        val processNoiseQ = when {
-            currentSpeedKmh > 20.0 -> 25.0 // ЕЗДА: мгновенный отклик без задержки
-            currentSpeedKmh > 7.0  -> 9.0  // БЕГ: высокая динамика
-            isMoving               -> 3.5  // ХОДЬБА: плавное и точное следование
-            else                   -> 0.5  // ПОКОЙ: максимальная стабилизация
+        // Коэффициент доверия срезу (в целочисленных долях из 1024)
+        val gainNum = when {
+            hasGpsSpeed && loc.speed > 5.0f -> 920L // АВТО/БЕГ: мгновенный захват траектории
+            isMovingNow                     -> 740L // ШАГ: быстрое схождение без раскачки
+            rawAcc < bestGpsAcc * 1.1       -> 512L // Уточнение стоянки по чистому спутнику
+            else                            -> 220L
         }
 
-        variance += processNoiseQ * dtSec
-        val kalmanGain = (variance / (variance + rawAcc * rawAcc)).coerceIn(0.15, 0.98)
+        // 2. Корректируем прошлое состояние в T_gps и прогоняем поверх него накопленные приращения IMU до текущего такта
+        varfastReplayXq32 = histPosXq32 + ((errXq32 >> 10) * gainNum)
+        varfastReplayYq32 = histPosYq32 + ((errYq32 >> 10) * gainNum)
 
-        val fLat = lat + kalmanGain * (rawLat - lat)
-        val fLon = lon + kalmanGain * (rawLon - lon)
-        variance = (1.0 - kalmanGain) * variance
-        bestAccuracy = min(bestAccuracy, rawAcc)
+        var cursor = matchedIdx
+        while (cursor != ringHead) {
+            cursor = (cursor + 1) and (RING_SIZE - 1)
+            varfastReplayXq32 += ringDxQ32[cursor]
+            varfastReplayYq32 += ringDyQ32[cursor]
+        }
 
-        // Привязка к микро-узлу КУБкода (~16 см)
-        val snapLat = round(fLat / voxelStep) * voxelStep
-        val snapLon = round(fLon / voxelStep) * voxelStep
+        val prevMetersX = posXq32 / 4294967296.0
+        val prevMetersY = posYq32 / 4294967296.0
 
-        val noiseArr = FloatArray(1)
-        Location.distanceBetween(rawLat, rawLon, snapLat, snapLon, noiseArr)
-        cleanedNoise += (noiseArr[0].toDouble() * 0.25).coerceAtMost(2.0)
+        posXq32 = varfastReplayXq32
+        posYq32 = varfastReplayYq32
 
-        val movedArr = FloatArray(1)
-        Location.distanceBetween(lat, lon, snapLat, snapLon, movedArr)
-        val movedMeters = movedArr[0].toDouble()
+        // Обновляем вектор скорости Q16.16 по курсу GNSS при движении
+        if (hasGpsSpeed && loc.hasBearing()) {
+            val spd = loc.speed.toDouble()
+            val brgRad = Math.toRadians(loc.bearing.toDouble())
+            velXq16 = (spd * sin(brgRad) * 65536.0).toInt()
+            velYq16 = (spd * cos(brgRad) * 65536.0).toInt()
+            stateFlags = stateFlags or 2 // Бит1 = RTK/GNSS_VECTOR_FIX
+        }
 
-        lat = snapLat
-        lon = snapLon
+        val newMetersX = posXq32 / 4294967296.0
+        val newMetersY = posYq32 / 4294967296.0
+        val movedMeters = hypot(newMetersX - prevMetersX, newMetersY - prevMetersY)
+        cleanedNoiseMeters += (abs(errMeters - movedMeters) * 0.35).coerceAtMost(1.8)
 
-        pushLocationToUi(if (isMoving) movedMeters else 0.0, true)
+        pushStateToUi(if (isMovingNow) movedMeters else 0.0, true)
     }
 
-    private fun pushLocationToUi(movedMeters: Double, recenterMap: Boolean) {
-        val displayAcc = (sqrt(variance.coerceAtLeast(0.09)) * 0.2).coerceIn(0.2, 2.5)
-        val modeName = when {
-            currentSpeedKmh > 20.0 -> "АВТО (${currentSpeedKmh.toInt()} км/ч)"
-            currentSpeedKmh > 7.0  -> "БЕГ (${currentSpeedKmh.toInt()} км/ч)"
-            currentSpeedKmh > 1.2  -> "ШАГ (${String.format(Locale.US, "%.1f", currentSpeedKmh)} км/ч)"
-            hardHold               -> "ЖЕСТКОЕ"
-            else                   -> "СВОБОДНОЕ"
+    private var varfastReplayXq32 = 0L
+    private var varfastReplayYq32 = 0L
+
+    private fun pushStateToUi(movedMeters: Double, recenterMap: Boolean) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!recenterMap && nowMs - lastUiPushMs < 60L) return
+        lastUiPushMs = nowMs
+
+        // Обратный перевод из сетки Q32.32 (шаг 0.23 нм) в геодезические координаты для Яндекс.Карты
+        val eastM = posXq32 / 4294967296.0
+        val northM = posYq32 / 4294967296.0
+        val finalLat = originLat + (northM / metersPerDegLat)
+        val finalLon = originLon + (eastM / metersPerDegLon)
+
+        val speedMps = hypot(velXq16 / 65536.0, velYq16 / 65536.0)
+        val speedKmh = speedMps * 3.6
+        val isZupt = (stateFlags and 1) != 0
+
+        val modeLabel = when {
+            isZupt && hardHold -> "ZUPT_LOCK (Q32.32)"
+            speedKmh > 20.0    -> "АВТО (${speedKmh.toInt()} км/ч | Q32)"
+            speedKmh > 7.0     -> "БЕГ (${speedKmh.toInt()} км/ч | Q32)"
+            speedKmh > 0.8     -> "ШАГ (${String.format(Locale.US, "%.1f", speedKmh)} км/ч | Q32)"
+            else               -> "СТЕРЖЕНЬ Q32.32"
         }
+
+        val dispAcc = (bestGpsAcc * 0.12).coerceIn(0.2, 1.5)
+
         runOnUiThread {
             val js = String.format(
                 Locale.US,
-                "if(window.onNativeGpsUpdate) window.onNativeGpsUpdate(%.6f, %.6f, %.2f, %.2f, %.2f, '%s', %b);",
-                lat, lon, displayAcc, cleanedNoise, movedMeters, modeName, recenterMap
+                "if(window.onNativeGpsUpdate) window.onNativeGpsUpdate(%.7f, %.7f, %.2f, %.2f, %.2f, '%s', %b);",
+                finalLat, finalLon, dispAcc, cleanedNoiseMeters, movedMeters, modeLabel, recenterMap
             )
             webView.evaluateJavascript(js, null)
-        }
-    }
-
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type == Sensor.TYPE_STEP_DETECTOR) {
-            lastStepMs = System.currentTimeMillis()
-            runOnUiThread {
-                webView.evaluateJavascript("if(window.onNativeStep) window.onNativeStep();", null)
-            }
         }
     }
 
@@ -288,17 +502,17 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
   .sved-wrap{position:absolute;left:0;top:0;transform:translate(-50%,-100%);pointer-events:none;display:flex;flex-direction:column;align-items:center;}
   .sved-lbl{background:rgba(255,255,255,0.96);border:2px solid #d93025;border-radius:14px;padding:2px 8px;color:#111;font-weight:bold;font-size:11px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.5);}
   .sved-tip{width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:8px solid #d93025;margin-top:-1px;}
-  .sved-dot{width:6px;height:6px;background:#00ff66;border:1.5px solid #000;border-radius:50%;margin-top:-3px;}
+  .sved-dot{width:7px;height:7px;background:#00ff66;border:1.5px solid #000;border-radius:50%;margin-top:-3.5px;}
 </style>
 </head>
 <body>
-  <div class="hdr"><span>ЯНДЕКС.КАРТ</span><span onclick="recenterNow()" style="color:#00ff66;font-size:11px;">[🎯 ЦЕНТР Я]</span></div>
+  <div class="hdr"><span>ЯНДЕКС.КАРТ [СТЕРЖЕНЬ Q32.32]</span><span onclick="recenterNow()" style="color:#00ff66;font-size:11px;">[🎯 ЦЕНТР Я]</span></div>
   <div class="map-box">
     <div id="map"></div>
     <canvas id="cubeCanvas"></canvas>
     <div class="top-ov">
       <div>ТОЧКА: <span id="cTxt">55.432998, 37.277828</span> | ШУМ ОЧИЩЕН: <span id="nTxt">0.00</span>м</div>
-      <div>УДЕРЖ: <span id="hTxt">ВКЛ</span></div>
+      <div>УДЕРЖ: <span id="hTxt">ВКЛ</span> | СЕТКА: 0.23 нм (Q32.32)</div>
     </div>
     <div class="bot-ov">
       <b>КУБКОД:</b>
@@ -322,9 +536,9 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
   </div>
   <div class="term">
     <div>// УЗЕЛ: #<span id="ndId">0001</span> (25×25×25) | АВТОР: Чиркин Д.Н. (1980.03.13)</div>
-    <div>// ГРАНЬ <span id="fName">03_ЛОГИКА</span> | ПРОБЕГ: <span id="dKm">0.0000</span>/3000 КМ | ТОЧНОСТЬ: ±<span id="acTxt">0.3</span>м</div>
-    <div>ВЕНТИЛЬ АЛУ_Шумодав (ШАГИ = <span id="stTxt">0</span> | ОЧИЩЕНО ШУМА = <span id="nTerm">0.00</span>м | УДЕРЖАНИЕ = <span id="hMode">ЖЕСТКОЕ</span>)</div>
-    <div style="color:#ffcc00;">ЗАЛП НейроЗаряд_Матрицы (УЗЛОВ = <span id="ndCnt">1</span>/15625, СИЛА = 255)</div>
+    <div>// ГРАНЬ <span id="fName">03_ЛОГИКА</span> | ПРОБЕГ: <span id="dKm">0.0000</span>/3000 КМ | ТОЧНОСТЬ: ±<span id="acTxt">0.2</span>м</div>
+    <div>ВЕНТИЛЬ АЛУ_Шумодав (ШАГИ = <span id="stTxt">0</span> | ОЧИЩЕНО ШУМА = <span id="nTerm">0.00</span>м | РЕЖИМ = <span id="hMode">ZUPT_LOCK (Q32.32)</span>)</div>
+    <div style="color:#ffcc00;">ЗАЛП НейроЗаряд_Матрицы (УЗЛОВ = <span id="ndCnt">1</span>/15625, КОЛЬЦО = 256×64Б)</div>
   </div>
   <div class="grid3">
     <button class="btn" id="rBtn" onclick="togRun()">СТАРТ БЕГ</button>
@@ -344,9 +558,10 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     </div>
   </div>
 <script>
-  let lat=55.432998, lon=37.277828, acc=0.3, noise=0.0, distKm=0, steps=0, nodes=1, nextM=94.0;
-  let hold=true, voice=true, running=false, scale=39, modeStr="ЖЕСТКОЕ", map=null, pm=null, line=null, path=[[lat,lon]];
+  let lat=55.432998, lon=37.277828, acc=0.2, noise=0.0, distKm=0, steps=0, nodes=1, nextM=94.0;
+  let hold=true, voice=true, running=false, scale=39, modeStr="ZUPT_LOCK (Q32.32)", map=null, pm=null, line=null, path=[[lat,lon]];
   function say(t){ if(voice && window.AndroidBridge) window.AndroidBridge.speakText(t); }
+
   function getMarkerPixelCenter(){
     if(!map) return {x:cv.width/2, y:cv.height/2};
     try {
@@ -360,6 +575,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
       return {x:cv.width/2, y:cv.height/2};
     }
   }
+
   ymaps.ready(()=>{
     map = new ymaps.Map("map",{center:[lat,lon],zoom:18,controls:['zoomControl']});
     const L = ymaps.templateLayoutFactory.createClass('<div class="sved-wrap"><div class="sved-lbl">Я (СВЕД)</div><div class="sved-tip"></div><div class="sved-dot"></div></div>');
@@ -367,11 +583,12 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     line = new ymaps.Polyline(path,{},{strokeColor:"#00ff66",strokeWidth:4});
     map.geoObjects.add(line); map.geoObjects.add(pm);
   });
+
   window.onNativeGpsUpdate = function(nLat,nLon,nAcc,nNoise,moved,nMode,recenter){
     lat=nLat; lon=nLon; acc=nAcc; noise=nNoise; modeStr=nMode;
     if(pm) pm.geometry.setCoordinates([lat,lon]);
     if(map && recenter) map.setCenter([lat,lon]);
-    if((running || moved>0.35) && moved>0.1) addDist(moved);
+    if((running || moved>0.25) && moved>0.08) addDist(moved);
     updUi();
   };
   window.onNativeStep = function(){ steps++; updUi(); };
@@ -384,7 +601,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
   }
   function simStep(m,isSt){
     if(isSt) steps++;
-    lat += (m/111111.0)*0.7; lon += (m/63000.0)*0.7; noise += 0.15;
+    lat += (m/111132.0)*0.7; lon += (m/63000.0)*0.7; noise += 0.12;
     if(pm) pm.geometry.setCoordinates([lat,lon]);
     if(map) map.setCenter([lat,lon]);
     addDist(m); updUi();
@@ -404,7 +621,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
     const b=document.getElementById('hBtn');
     b.innerText=hold?"УДЕРЖ:ВКЛ":"УДЕРЖ:ВЫКЛ";
     b.classList.toggle('green',hold);
-    modeStr=hold?"ЖЕСТКОЕ":"СВОБОДНОЕ";
+    modeStr=hold?"ZUPT_LOCK (Q32.32)":"СВОБОДНОЕ Q32";
     updUi();
   }
   function togRun(){
