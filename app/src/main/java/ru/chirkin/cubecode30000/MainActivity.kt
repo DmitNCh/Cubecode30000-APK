@@ -285,7 +285,10 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
   .btn.gold{background:#33270d;border-color:#997414;color:#ffcc00;}
   .term{margin:4px 5px;padding:7px;background:#040911;border:1px solid #16304b;border-radius:6px;color:#00ff66;font-size:10.5px;line-height:1.38;}
   .arch{margin:4px 5px;padding:7px;background:#050b14;border:1px solid #15273e;border-radius:6px;color:#8fa6c4;font-size:10.5px;line-height:1.35;flex:1;display:flex;flex-direction:column;justify-content:space-between;}
-  .sved-lbl{background:rgba(255,255,255,0.95);border:2px solid #d93025;border-radius:12px;padding:2px 7px;color:#111;font-weight:bold;font-size:11px;white-space:nowrap;transform:translate(-50%,-130%);}
+  .sved-wrap{position:absolute;left:0;top:0;transform:translate(-50%,-100%);pointer-events:none;display:flex;flex-direction:column;align-items:center;}
+  .sved-lbl{background:rgba(255,255,255,0.96);border:2px solid #d93025;border-radius:14px;padding:2px 8px;color:#111;font-weight:bold;font-size:11px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.5);}
+  .sved-tip{width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:8px solid #d93025;margin-top:-1px;}
+  .sved-dot{width:6px;height:6px;background:#00ff66;border:1.5px solid #000;border-radius:50%;margin-top:-3px;}
 </style>
 </head>
 <body>
@@ -344,9 +347,22 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
   let lat=55.432998, lon=37.277828, acc=0.3, noise=0.0, distKm=0, steps=0, nodes=1, nextM=94.0;
   let hold=true, voice=true, running=false, scale=39, modeStr="ЖЕСТКОЕ", map=null, pm=null, line=null, path=[[lat,lon]];
   function say(t){ if(voice && window.AndroidBridge) window.AndroidBridge.speakText(t); }
+  function getMarkerPixelCenter(){
+    if(!map) return {x:cv.width/2, y:cv.height/2};
+    try {
+      const proj = map.options.get('projection');
+      const z = map.getZoom();
+      const gp = proj.toGlobalPixels([lat,lon], z);
+      const cp = map.converter.globalToPage(gp);
+      const rect = cv.getBoundingClientRect();
+      return {x: cp[0] - rect.left, y: cp[1] - rect.top};
+    } catch(e) {
+      return {x:cv.width/2, y:cv.height/2};
+    }
+  }
   ymaps.ready(()=>{
     map = new ymaps.Map("map",{center:[lat,lon],zoom:18,controls:['zoomControl']});
-    const L = ymaps.templateLayoutFactory.createClass('<div class="sved-lbl">Я (СВЕД)</div>');
+    const L = ymaps.templateLayoutFactory.createClass('<div class="sved-wrap"><div class="sved-lbl">Я (СВЕД)</div><div class="sved-tip"></div><div class="sved-dot"></div></div>');
     pm = new ymaps.Placemark([lat,lon],{},{iconLayout:L});
     line = new ymaps.Polyline(path,{},{strokeColor:"#00ff66",strokeWidth:4});
     map.geoObjects.add(line); map.geoObjects.add(pm);
@@ -428,7 +444,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener,
   window.onresize=rsz; rsz();
   function drawCube(){
     ctx.clearRect(0,0,cv.width,cv.height);
-    const cx=cv.width/2, cy=cv.height/2, sc=(scale/39)*Math.min(cx,cy)*0.65;
+    const pt=getMarkerPixelCenter(), cx=pt.x, cy=pt.y, sc=(scale/39)*Math.min(cv.width/2,cv.height/2)*0.65;
     ry+=0.005;
     const cy1=Math.cos(ry), sy1=Math.sin(ry), cx1=Math.cos(0.45), sx1=Math.sin(0.45);
     function pr(x,y,z){
